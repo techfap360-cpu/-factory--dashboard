@@ -893,7 +893,7 @@
       <label class="ws-field">Shift<select id="ws-shift" onchange="wsChanged()"><option>Day</option><option>Night</option></select></label>
       <label class="ws-field">Hour (S)<input type="number" id="ws-s" value="8" min="0" max="24" step="0.5" oninput="wsChanged()"></label>
       <label class="ws-field">Hour (O)<input type="number" id="ws-o" value="0" min="0" max="24" step="0.5" oninput="wsChanged()"></label>
-      <span class="ws-note">Date, Shift, Hour পরিবর্তন করলে এখানের ভিউ ও PDF-এ আপডেট হবে</span>
+      <span class="ws-note" id="ws-note">Date / Shift বদলালে সেই দিনের ডাটা আসবে</span>
     </div>
     <div class="sheet-modal-body" id="ws-body">
       <div class="no-data" id="ws-loading" style="color:#5f6368">Loading…</div>
@@ -1608,6 +1608,7 @@ async function openWorksheet(e, mid) {
     const oL = wsFind(rows, 'O:'); if (oL) loc.o = { r: oL.r, c: oL.c + 1 };
     if (oL) loc.total = { r: oL.r + 1, c: oL.c + 1 };
     WS.loc = loc;
+    WS.orig = { date: loc.date ? wsParseDate(rows[loc.date.r][loc.date.c]) : '', shift: loc.shift ? rows[loc.shift.r][loc.shift.c].trim().toLowerCase() : '' };
 
     // defaults: date & shift from the sheet, Hour S = 8, Hour O = 0
     if (loc.date) document.getElementById('ws-date').value = wsParseDate(rows[loc.date.r][loc.date.c]);
@@ -1626,12 +1627,98 @@ async function openWorksheet(e, mid) {
   }
 }
 
+
+// ---- build the worksheet rows for any date + shift from the dashboard records ----
+function wsBuildFromRecords(baseRows, iso, shift) {
+  const rows = baseRows.map(r => r.slice());
+  const DAYMS = 864e5, H = 36e5, off = S_OFF(), dayOf = t => Math.floor((t - off) / DAYMS) * DAYMS + off;
+  const recs = (allRows[WS.mid] || []).filter(r => {
+    const sh = shiftName(r[C.shift]); if (sh.toLowerCase() !== shift.toLowerCase()) return false;
+    const t = new Date(r[C.timestamp]).getTime(); if (isNaN(t)) return false;
+    const ds = dayOf(sh === 'Night' ? t - 12 * H : t - 1000);
+    return new Date(ds).toLocaleDateString('en-CA', { timeZone: 'Asia/Dhaka' }) === iso;
+  });
+  // header cells
+  const find = (name, fb) => {
+    for (let r = 0; r < Math.min(rows.length, 12); r++) { const c = rows[r].findIndex(x => x.trim().toLowerCase() === name.toLowerCase()); if (c >= 0 && r >= 5) return c; }
+    return fb;
+  };
+  const hr = rows.findIndex(r => r[0].trim() === 'Work Order');
+  if (hr < 0) return { rows, n: 0 };
+  const cl = { wo: 0, label: 1, len: 2, fr: find('Fr (C)', 3), bk: find('Bk (C)', 4), blk: find('No of Block', 5), spd: find('Speed', 6),
+    oq: find('Order QTY', 7), om: find('Order Mtr', 8), pq: find('Print QTY', 9), pm: find('Print Mtr', 10),
+    su: find('Setup Time', 11), pt: find('Production Time', 12), code: find('Code', 13), lt: find('Time (min)', 14), sm: find('Setup (min)', 15), pm2: find('Prod (min)', 16) };
+  let first = hr + 2;
+  let noteRow = rows.findIndex((r, i) => i > first && r[0].trim().toLowerCase() === 'note:');
+  if (noteRow < 0) noteRow = first + 25;
+  const width = rows[0].length, blank = () => new Array(width).fill('');
+  const need = Math.max(recs.length, noteRow - first);
+  const dataRows = [];
+  const head = (LOADINFO[WS.mid] || {}).head || [];
+  const bi = head.findIndex(h => /block/i.test(h) && !/defect/i.test(h));
+  const secOf = v => hmsToSec(formatDuration(v));
+  const f1 = n => (+n).toFixed(1), f2 = n => (+n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fi = n => Math.round(+n || 0).toLocaleString('en-US');
+  const num = v => parseFloat(String(v).replace(/,/g, '')) || 0;
+  const tot = { om: 0, pm: 0, oq: 0, pq: 0, lt: 0, sm: 0, pm2: 0 };
+  recs.sort((x, y) => x[C.timestamp] < y[C.timestamp] ? -1 : 1).forEach(r => {
+    const row = blank(), len = num(r[C.length]), oq = num(r[C.targetQty]), pq = num(r[C.counterPcs]), pmv = num(r[C.counterM]);
+    const om = oq * len / 1000;
+    const codes = [], lossSec = LOSS_CODES.reduce((sum, c) => { const x = secOf(r[C[c]]); if (x > 0) codes.push(c); return sum + x; }, 0);
+    const setSec = secOf(r[C.setup]), runSec = secOf(r[C.runDuration]);
+    row[cl.wo] = r[C.job] || ''; row[cl.label] = r[C.dieCat] || ''; row[cl.len] = len ? String(len) : '';
+    row[cl.fr] = r[C.procFr] || ''; row[cl.bk] = r[C.procBk] || ''; row[cl.blk] = bi >= 0 && r.raw ? (r.raw[bi] || '') : '';
+    row[cl.spd] = r[C.speed] === '' ? '' : f1(num(r[C.speed]));
+    row[cl.oq] = fi(oq); row[cl.om] = f2(om); row[cl.pq] = fi(pq); row[cl.pm] = f2(pmv);
+    row[cl.su] = formatDuration(r[C.setup]).replace('–', '00:00:00'); row[cl.pt] = formatDuration(r[C.runDuration]).replace('–', '00:00:00');
+    row[cl.code] = codes.join(', '); row[cl.lt] = f1(lossSec / 60); row[cl.sm] = f1(setSec / 60); row[cl.pm2] = f1(runSec / 60);
+    tot.om += om; tot.pm += pmv; tot.oq += oq; tot.pq += pq; tot.lt += lossSec / 60; tot.sm += setSec / 60; tot.pm2 += runSec / 60;
+    dataRows.push(row);
+  });
+  while (dataRows.length < need) dataRows.push(blank());
+  rows.splice(first, noteRow - first, ...dataRows);
+  noteRow = first + dataRows.length;
+  // totals row (the row holding "Total" next to the Note)
+  const tr = rows[noteRow];
+  const tc = tr ? tr.findIndex(x => x.trim().toLowerCase() === 'total') : -1;
+  if (tc >= 0) { tr[tc + 1] = f1(tot.lt); tr[tc + 2] = f1(tot.sm); tr[tc + 3] = f1(tot.pm2); }
+  // output totals in the S row, O row stays 0
+  const L = WS.loc, put = (r, c, v) => { if (rows[r] && c < rows[r].length) rows[r][c] = v; };
+  if (L.s) {
+    const r0 = L.s.r, sc = L.s.c;   // columns: Mtr label, order mtr, print mtr, Pcs label, order qty, print qty
+    const sums = [f2(tot.om), f2(tot.pm), null, fi(tot.oq), fi(tot.pq)];
+    for (let k = 0; k < 5; k++) if (sums[k] !== null) { put(r0, sc + 2 + k, sums[k]); put(r0 + 1, sc + 2 + k, k < 2 ? '0.00' : '0'); put(r0 + 2, sc + 2 + k, sums[k]); }
+  }
+  // staff
+  const sn = wsFind(rows, 'Staff Name:'); const sid = wsFind(rows, 'ID:');
+  if (sn) rows[sn.r][wsNextNonEmptyOrBlank(rows, sn.r, sn.c)] = recs.length ? (recs[recs.length - 1][C.operator] || '') : '';
+  if (sid) rows[sid.r][sid.c + 1] = recs.length ? (recs[recs.length - 1][C.operatorId] || '') : '';
+  return { rows, n: recs.length };
+}
+function wsNextNonEmptyOrBlank(rows, r, c) {   // first cell right of a label (blank or not), skipping one empty spacer column
+  return c + 2 < rows[r].length && rows[r][c + 1].trim() === '' && rows[r][c + 2].trim() !== '' ? c + 2 : c + 1;
+}
+
 function wsChanged() {
-  const rows = WS.rows.map(r => r.slice()), L = WS.loc;
+  const dateIso = document.getElementById('ws-date').value, shiftSel = document.getElementById('ws-shift').value;
+  const same = dateIso === WS.orig.date && shiftSel.toLowerCase() === WS.orig.shift;
+  let rows, note;
+  if (same) { rows = WS.rows.map(r => r.slice()); note = 'ডাটা: Google Sheet-এর Worksheet থেকে'; }
+  else {
+    const res = wsBuildFromRecords(WS.rows, dateIso, shiftSel);
+    rows = res.rows;
+    note = res.n ? `ডাটা: Dashboard রেকর্ড থেকে (${res.n} টি এন্ট্রি)` : 'এই তারিখ ও শিফটে কোনো রেকর্ড পাওয়া যায়নি';
+  }
+  document.getElementById('ws-note').textContent = note;
+  // the row layout may change (extra rows), so locate the editable cells again on this copy
+  const L = {};
+  const d = wsFind(rows, 'Date:'); if (d) L.date = { r: d.r, c: wsNextNonEmpty(rows, d.r, d.c) };
+  const sh = wsFind(rows, 'Shift:'); if (sh) L.shift = { r: sh.r, c: wsNextNonEmpty(rows, sh.r, sh.c) };
+  const sL = wsFind(rows, 'S:'); if (sL) L.s = { r: sL.r, c: sL.c + 1 };
+  const oL = wsFind(rows, 'O:'); if (oL) { L.o = { r: oL.r, c: oL.c + 1 }; L.total = { r: oL.r + 1, c: oL.c + 1 }; }
   const set = (p, v) => { if (p && rows[p.r] && p.c < rows[p.r].length) rows[p.r][p.c] = v; };
-  const dateIso = document.getElementById('ws-date').value;
   if (dateIso) set(L.date, wsFmtDate(dateIso));
-  set(L.shift, document.getElementById('ws-shift').value);
+  set(L.shift, shiftSel);
   const sv = wsNum(document.getElementById('ws-s').value), ov = wsNum(document.getElementById('ws-o').value);
   set(L.s, wsFmtHr(sv)); set(L.o, wsFmtHr(ov)); set(L.total, wsFmtHr(sv + ov));
   const editKeys = new Set(['date','shift','s','o','total'].filter(k => L[k]).map(k => L[k].r + ':' + L[k].c));
@@ -1678,18 +1765,20 @@ async function downloadWorksheetPDF() {
   try {
     if (!window.html2canvas) await wsLoadScript('https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js');
     if (!window.jspdf) await wsLoadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
-    // capture the full table off-screen so nothing is cut by the scroll area
+    // A4 landscape, 0.04 inch margin on every side
+    const M = 0.04, PW = 11.69 - 2 * M, PH = 8.27 - 2 * M;
+    const W = 1500, targetH = Math.round(W * PH / PW);
     const holder = document.createElement('div');
-    holder.style.cssText = 'position:fixed;left:-100000px;top:0;background:#fff;padding:12px;width:max-content;';
-    holder.appendChild(document.getElementById('ws-table').cloneNode(true));
-    document.body.appendChild(holder);
+    holder.style.cssText = `position:fixed;left:-100000px;top:0;background:#fff;width:${W}px;`;
+    const tbl = document.getElementById('ws-table').cloneNode(true);
+    tbl.style.cssText = 'width:100%;border-collapse:collapse;';
+    holder.appendChild(tbl); document.body.appendChild(holder);
+    if (tbl.offsetHeight < targetH) tbl.style.height = targetH + 'px';   // stretch rows so the sheet fills the page
     const canvas = await html2canvas(holder, { scale: 2, backgroundColor: '#fff' });
     document.body.removeChild(holder);
-    const landscape = canvas.width / canvas.height > 1.2;
-    const pdf = new window.jspdf.jsPDF({ orientation: landscape ? 'l' : 'p', unit: 'pt', format: 'a4' });
-    const pw = pdf.internal.pageSize.getWidth() - 28, ph = pdf.internal.pageSize.getHeight() - 28;
-    const k = Math.min(pw / canvas.width, ph / canvas.height);
-    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', 14, 14, canvas.width * k, canvas.height * k);
+    const pdf = new window.jspdf.jsPDF({ orientation: 'landscape', unit: 'in', format: 'a4' });
+    const k = Math.min(PW / canvas.width, PH / canvas.height), w = canvas.width * k, h = canvas.height * k;
+    pdf.addImage(canvas.toDataURL('image/png'), 'PNG', M + (PW - w) / 2, M + (PH - h) / 2, w, h);
     const dt = (wsFmtDate(document.getElementById('ws-date').value) || 'worksheet').replace(/\s+/g, '-');
     pdf.save(`${WS.mid}_Worksheet_${dt}_${document.getElementById('ws-shift').value}.pdf`);
   } catch (err) {
